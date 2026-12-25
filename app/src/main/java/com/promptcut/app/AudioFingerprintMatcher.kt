@@ -18,17 +18,25 @@ object AudioFingerprintMatcher {
      */
     fun find(reference: FloatArray, sample: FloatArray, hopSec: Double): AudioMatch? {
         if (hopSec <= 0.0 || sample.size < 60 || reference.size < sample.size) return null
-        val ref = normalize(reference)
-        val query = normalize(sample)
-        if (ref == null || query == null) return null
+        val query = normalize(sample) ?: return null
+        if (normalize(reference) == null) return null
 
         val scores = ArrayList<Pair<Int, Double>>()
         val stride = (0.10 / hopSec).toInt().coerceAtLeast(1)
         var i = 0
-        while (i + query.size <= ref.size) {
+        while (i + query.size <= reference.size) {
+            var mean = 0.0
+            for (j in query.indices) mean += reference[i + j]
+            mean /= query.size
             var dot = 0.0
-            for (j in query.indices) dot += ref[i + j] * query[j]
-            scores += i to (dot / query.size)
+            var energy = 0.0
+            for (j in query.indices) {
+                val centered = reference[i + j] - mean
+                dot += centered * query[j]
+                energy += centered * centered
+            }
+            val score = if (energy < 1e-8) -1.0 else dot / sqrt(energy * query.size)
+            scores += i to score.coerceIn(-1.0, 1.0)
             i += stride
         }
         if (scores.isEmpty()) return null
