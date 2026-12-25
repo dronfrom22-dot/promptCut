@@ -370,6 +370,25 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Assign matched clips their song offsets; unmatched segments are kept after the song timeline. */
+    private fun placeMatchedSegments(input: EditPlan): EditPlan {
+        val reliable = audioMatches.values.filter { it.reliable }.associateBy { it.clipIndex }
+        if (reliable.isEmpty()) return input
+        val matched = input.segments.filter { reliable.containsKey(it.clip) }
+            .map { seg -> seg.copy(timelineStartSec = (reliable[seg.clip]!!.offsetSec + seg.start).coerceAtLeast(0.0)) }
+            .sortedBy { it.timelineStartSec }
+        val unmatched = input.segments.filterNot { reliable.containsKey(it.clip) }
+        if (matched.isEmpty()) return input
+        val matchedEnd = matched.maxOf { (it.timelineStartSec ?: 0.0) + it.outputSec }
+        var cursor = matchedEnd
+        val appended = unmatched.map { seg ->
+            val placed = seg.copy(timelineStartSec = cursor)
+            cursor += seg.outputSec
+            placed
+        }
+        return input.copy(segments = matched + appended)
+    }
+
     fun searchLibrary(query: String? = null) {
         val q = (query ?: libQuery).ifBlank { MusicLibrary.defaultQuery(mood, occasion) }
         libQuery = q
@@ -530,6 +549,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             busy = true
             try {
                 analysisJob?.let { if (it.isActive) { status = "Finishing watching your clips…"; it.join() } }
+                matchingJob?.let { if (it.isActive) { status = "Finishing audio matching…"; it.join() } }
                 val client = clientFor(provider, key, settings.model(provider))
                 val aiName = provider.displayName.substringBefore(" (")
                 // Exact requests are applied by code: time cuts and object crops.
@@ -639,6 +659,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 chat += ChatMessage(false, "${newPlan.summary} (${round1(newPlan.totalSec)} s, ${newPlan.segments.size} shots, " +
                     "${newPlan.effectiveTransition.label.lowercase()} transitions, ${newPlan.color.label.lowercase()} look)")
 
+                // A user-selected full song is the reference timeline: start its soundtrack at 0,
+                // not at a beat-picked excerpt, so matched clip positions stay aligned.
                 val music: MusicMux.Source? = when (musicSource) {
                     MusicSource.ORIGINAL -> null
                     MusicSource.MOOD -> {
@@ -648,7 +670,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.Default) { MusicSynth.render(newPlan.mood, minOf(newPlan.totalSec + 2, 95.0), f) }
                         MusicMux.Source.File(Uri.fromFile(f), 0.0)
                     }
-                    MusicSource.MY_SONG, MusicSource.LIBRARY -> songNow?.let { s ->
+                    MusicSource.MY_SONG -> songNow?.let { s -> MusicMux.Source.File(s.uri, 0.0) }
+                    MusicSource.LIBRARY -> songNow?.let { s ->
                         val start = s.envelope?.let { Beat.bestStart(it, 0.02, minOf(newPlan.totalSec, 30.0), s.tempo) } ?: 0.0
                         MusicMux.Source.File(s.uri, start)
                     }
@@ -676,6 +699,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                         targetSec = target, usableSec = usableFootage())
                 }
 
+                newPlan = placeMatchedSegments(newPlan)
+                val matchedCount = newPlan.segments.count { it.timelineStartSec != null }
+                if (matchedCount > 0) {
+                    chat += ChatMessage(false, "🎵 Placed $matchedCount video segment(s) at their detected positions in the full song. Empty sections are left blank for you to fill.")
+                }
                 var video = renderPlan(newPlan, music)
                 var musicNow = music
                 var report = inspect(newPlan, video, musicNow)
