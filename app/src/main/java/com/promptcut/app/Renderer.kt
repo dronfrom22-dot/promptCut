@@ -197,10 +197,19 @@ object Renderer {
     private fun fullComposition(plan: EditPlan, clips: List<Clip>): Composition {
         val byIndex = clips.associateBy { it.meta.index }
         val keepClipSound = plan.segments.any { byIndex[it.clip]?.meta?.hasAudio == true && plan.originalVolume * it.soundGain > 0.02 }
-        val items = plan.segments.mapIndexedNotNull { i, seg -> byIndex[seg.clip]?.let { shotItem(plan, seg, it, i, keepClipSound) } }
-        val sequence = EditedMediaItemSequence.Builder(items)
-            .experimentalSetForceAudioTrack(keepClipSound)
-            .build()
+        val sequenceBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO))
+        var cursorSec = 0.0
+        plan.segments.forEachIndexed { i, seg ->
+            val clip = byIndex[seg.clip] ?: return@forEachIndexed
+            val requestedStart = seg.timelineStartSec ?: cursorSec
+            val timelineStart = requestedStart.coerceAtLeast(cursorSec)
+            val gapSec = timelineStart - cursorSec
+            if (gapSec > 0.02) sequenceBuilder.addGap((gapSec * 1_000_000).toLong())
+            sequenceBuilder.addItem(shotItem(plan, seg, clip, i, keepClipSound))
+            cursorSec = timelineStart + seg.outputSec
+        }
+        sequenceBuilder.experimentalSetForceAudioTrack(keepClipSound)
+        val sequence = sequenceBuilder.build()
         return Composition.Builder(sequence)
             .apply { if (clips.any { it.isHdr }) setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL) }
             .setEffects(Effects(listOf(FadeProcessor(plan.totalSec)), emptyList()))
@@ -215,7 +224,7 @@ object Renderer {
     ): File {
         val byIndex = clips.associateBy { it.meta.index }
         val keepClipSound = plan.segments.any { byIndex[it.clip]?.meta?.hasAudio == true && plan.originalVolume * it.soundGain > 0.02 }
-        val parts = mutableListOf<File>()
+        val parts = mutableListOf<Pair<File, Double>>()
         val n = plan.segments.size
         var skipped = 0
 
@@ -240,16 +249,22 @@ object Renderer {
                     catch (e2: CancellationException) { throw e2 } catch (e2: Exception) { false }
                 } else false
             }
-            if (ok) parts += part else skipped++
+            if (ok) parts += part to (seg0.timelineStartSec ?: parts.lastOrNull()?.let { it.second + getVideoDurationSec(it.first) } ?: 0.0) else skipped++
         }
         if (parts.isEmpty()) throw RenderException("Couldn't render any of the shots on this phone. Try fewer or shorter clips.")
 
         onStatus("Joining ${parts.size} shots…")
-        val joined = parts.map { f ->
-            EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(f))).build()
+        val joinBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO))
+        var joinCursor = 0.0
+        parts.forEach { (file, requestedStart) ->
+            val start = requestedStart.coerceAtLeast(joinCursor)
+            if (start - joinCursor > 0.02) joinBuilder.addGap(((start - joinCursor) * 1_000_000).toLong())
+            joinBuilder.addItem(EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(file))).build())
+            joinCursor = start + getVideoDurationSec(file)
         }
-        val finalComp = Composition.Builder(EditedMediaItemSequence.Builder(joined).experimentalSetForceAudioTrack(true).build())
-            .setEffects(Effects(listOf(FadeProcessor(plan.totalSec)), emptyList()))
+        joinBuilder.experimentalSetForceAudioTrack(true)
+        val finalComp = Composition.Builder(joinBuilder.build())
+            .setEffects(Effects(listOf(FadeProcessor(maxOf(plan.totalSec, joinCursor))), emptyList()))
             .build()
         try {
             export(context, finalComp, out) { p -> onProgress(80 + p / 5) }
@@ -258,9 +273,21 @@ object Renderer {
         } catch (e: Exception) {
             throw RenderException("Joining the shots failed: ${(e as? ExportException)?.errorCodeName ?: e.message}", e)
         }
-        parts.forEach { it.delete() }
+        parts.forEach { it.first.delete() }
         if (skipped > 0) onStatus("Done. $skipped shot(s) couldn't be rendered and were left out.")
         return out
+    }
+
+    private fun getVideoDurationSec(file: File): Double {
+        val extractor = android.media.MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            val durationUs = (0 until extractor.trackCount).mapNotNull { i ->
+                extractor.getTrackFormat(i).takeIf { it.getString(android.media.MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+                    ?.let { if (it.containsKey(android.media.MediaFormat.KEY_DURATION)) it.getLong(android.media.MediaFormat.KEY_DURATION) else null }
+            }.maxOrNull() ?: 0L
+            durationUs / 1_000_000.0
+        } catch (_: Exception) { 0.0 } finally { extractor.release() }
     }
 
     // ------------------------------------------------------------------ export
