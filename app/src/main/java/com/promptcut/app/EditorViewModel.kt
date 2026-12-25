@@ -30,6 +30,14 @@ class Song(
     val credit: String? = null,
 )
 
+data class ClipAudioMatch(
+    val clipIndex: Int,
+    val offsetSec: Double,
+    val correlation: Double,
+    val margin: Double,
+    val reliable: Boolean,
+)
+
 val OCCASIONS = listOf("birthday", "travel", "wedding", "family", "kids", "friends", "party", "festival", "sports", "pets", "food", "vlog", "other")
 val LENGTHS = listOf(0, 15, 30, 60, 180, 600)
 
@@ -73,6 +81,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /** Length the user asked for in words ("make a 20 second video"); kept for later changes. */
     var askedLengthSec by mutableStateOf<Double?>(null); private set
     var song by mutableStateOf<Song?>(null); private set
+    val audioMatches = mutableStateMapOf<Int, ClipAudioMatch>()
+    var matchingAudio by mutableStateOf(false); private set
 
     // Free song library
     val libResults = mutableStateListOf<LibraryTrack>()
@@ -96,6 +106,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private var job: Job? = null
     private var analysisJob: Job? = null
+    private var matchingJob: Job? = null
     private var cachedFrames: List<Frame>? = null
 
     val totalFootage: Double get() = clips.sumOf { it.meta.durationSec }
@@ -167,6 +178,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             cachedFrames = null
             status = if (loaded.size < uris.size) "Some files couldn't be read and were skipped." else null
             understand()
+            if (song != null) matchAudioFragments()
         }
     }
 
@@ -181,8 +193,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startOver() {
-        job?.cancel(); analysisJob?.cancel()
-        clips.clear(); insights.clear(); chat.clear(); clipCuts.clear(); askedLengthSec = null
+        job?.cancel(); analysisJob?.cancel(); matchingJob?.cancel()
+        clips.clear(); insights.clear(); chat.clear(); clipCuts.clear(); audioMatches.clear(); askedLengthSec = null
         plan = null; output = null; qa = null; status = null; busy = false; analyzing = false
         suggestions = null; selectedPreset = null; cachedFrames = null; windows = null
     }
@@ -317,8 +329,44 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             if (s == null) { status = "Couldn't read that audio file. Try another song."; return@launch }
             song = s
             musicSource = MusicSource.MY_SONG
-            status = if (s.tempo != null) "Song ready: ${name.substringBeforeLast('.')} (${s.tempo.bpm.toInt()} BPM, cuts will follow the beat)."
+            status = if (s.tempo != null) "Song ready: ${name.substringBeforeLast('.')} (${s.tempo.bpm.toInt()} BPM)."
             else "Song ready: ${name.substringBeforeLast('.')}."
+            if (clips.isNotEmpty()) matchAudioFragments()
+        }
+    }
+
+    /** Compare each imported clip's soundtrack against the selected complete song. */
+    fun matchAudioFragments() {
+        val reference = song?.envelope ?: return
+        if (clips.isEmpty() || matchingAudio) return
+        matchingJob?.cancel()
+        matchingJob = viewModelScope.launch {
+            matchingAudio = true
+            audioMatches.clear()
+            try {
+                val snapshot = clips.toList()
+                for ((i, clip) in snapshot.withIndex()) {
+                    if (!clip.meta.hasAudio) continue
+                    status = "Matching audio ${i + 1}/${snapshot.size}: ${clip.meta.name}"
+                    val envelope = withContext(Dispatchers.IO) {
+                        AudioTools.envelope(ctx, clip.uri, 0.02, clip.meta.durationSec)
+                    } ?: continue
+                    val match = withContext(Dispatchers.Default) {
+                        AudioFingerprintMatcher.find(reference, envelope, 0.02)
+                    } ?: continue
+                    audioMatches[clip.meta.index] = ClipAudioMatch(
+                        clip.meta.index, match.offsetSec, match.correlation, match.margin, match.reliable
+                    )
+                }
+                val reliable = audioMatches.values.count { it.reliable }
+                status = "Audio matching finished: ${reliable} reliable match(es) out of ${audioMatches.size}. Check low-confidence results before editing."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = "Audio matching failed: ${e.message ?: "couldn't analyse the clips"}."
+            } finally {
+                matchingAudio = false
+            }
         }
     }
 
