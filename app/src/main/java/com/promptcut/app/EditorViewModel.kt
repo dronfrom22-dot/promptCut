@@ -700,6 +700,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 newPlan = placeMatchedSegments(newPlan)
+                plan = newPlan
                 val matchedCount = newPlan.segments.count { it.timelineStartSec != null }
                 if (matchedCount > 0) {
                     chat += ChatMessage(false, "🎵 Placed $matchedCount video segment(s) at their detected positions in the full song. Empty sections are left blank for you to fill.")
@@ -746,7 +747,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                                     musicOn = musicSource != MusicSource.ORIGINAL, useAllClips = useAll, order = order, cuts = clipCuts.toMap(), targetSec = target,
                     keepAiLengths = !isOn(Opt.MOOD) && intents.mood == null,
                                 )
-                            fixPlan = pinEdges(ruled, CutRefiner.refine(ruled, durations, insights.toMap(), grid))
+                            fixPlan = placeMatchedSegments(pinEdges(ruled, CutRefiner.refine(ruled, durations, insights.toMap(), grid)))
                             fixedNotes += "replaced dull or broken shots"
                             needRender = true
                         }
