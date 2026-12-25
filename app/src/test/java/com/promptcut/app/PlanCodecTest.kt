@@ -42,6 +42,18 @@ class PlanCodecTest {
         assertEquals(1.23, again.segments[0].start, 0.001)
     }
 
+    @Test fun preservesSongTimelinePositionsAndGapDuration() {
+        val p = PlanCodec.parse("""{"segments":[
+            {"clip":0,"start":0,"end":4,"timeline_start":12.5},
+            {"clip":1,"start":0,"end":3,"timeline_start":24.0}
+        ]}""", clips)
+        assertEquals(12.5, p.segments[0].timelineStartSec!!, 0.001)
+        assertEquals(24.0, p.segments[1].timelineStartSec!!, 0.001)
+        assertEquals(27.0, p.totalSec, 0.001)
+        val again = PlanCodec.parse(p.toJson(), clips)
+        assertEquals(24.0, again.segments[1].timelineStartSec!!, 0.001)
+    }
+
     @Test fun picksNewestStableGeminiFlash() {
         val names = listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.0-flash-preview",
             "gemini-3.0-flash", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro", "text-embedding-004")

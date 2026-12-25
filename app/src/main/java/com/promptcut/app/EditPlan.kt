@@ -90,6 +90,8 @@ data class Segment(
     val focusX: Double? = null,
     /** Final volume of the shot's own sound (set by the film rules). */
     val soundGain: Double = 1.0,
+    /** Absolute position on the final song/video timeline; null keeps the legacy sequential edit. */
+    val timelineStartSec: Double? = null,
 ) {
     /** Length of this segment in the final video (after speed change). */
     val outputSec: Double get() = (end - start) / speed
@@ -113,7 +115,9 @@ data class EditPlan(
 ) {
     val effectiveTransition: Transition get() = if (transition == Transition.AUTO) Transition.forMood(mood) else transition
 
-    val totalSec: Double get() = segments.sumOf { it.outputSec }
+    val totalSec: Double get() = if (segments.any { it.timelineStartSec != null }) {
+        segments.maxOfOrNull { (it.timelineStartSec ?: 0.0) + it.outputSec } ?: 0.0
+    } else segments.sumOf { it.outputSec }
 
     fun toJson(): String = JSONObject().apply {
         put("summary", summary)
@@ -131,6 +135,7 @@ data class EditPlan(
                     put("clip", s.clip); put("start", round2(s.start)); put("end", round2(s.end)); put("speed", s.speed)
                     if (s.why.isNotBlank()) put("why", s.why)
                     s.sound?.let { put("sound", if (it) "on" else "off") }
+                    s.timelineStartSec?.let { put("timeline_start", round2(it)) }
                 })
             }
         })
@@ -177,7 +182,8 @@ object PlanCodec {
             if (end - start < MIN_SEGMENT_SEC) continue
             val speed = s.optDouble("speed", 1.0).takeIf { !it.isNaN() && it > 0 }?.coerceIn(0.25, 4.0) ?: 1.0
             val snd = when (s.optString("sound").trim().lowercase()) { "on", "true", "yes", "original" -> true; "off", "false", "no", "music" -> false; else -> null }
-            segments += Segment(clip.index, start, end, speed, s.optString("why", "").trim().take(80), sound = snd)
+            val timelineStart = if (s.has("timeline_start")) s.optDouble("timeline_start", 0.0).takeIf { !it.isNaN() && it >= 0.0 } else null
+            segments += Segment(clip.index, start, end, speed, s.optString("why", "").trim().take(80), sound = snd, timelineStartSec = timelineStart)
         }
         if (segments.isEmpty()) throw PlanException("No usable segments: each needs a valid clip index and end > start within the clip's duration.")
         val title = obj.optString("title", "").trim().take(60).ifBlank { null }

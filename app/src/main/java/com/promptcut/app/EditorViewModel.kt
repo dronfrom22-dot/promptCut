@@ -30,6 +30,14 @@ class Song(
     val credit: String? = null,
 )
 
+data class ClipAudioMatch(
+    val clipIndex: Int,
+    val offsetSec: Double,
+    val correlation: Double,
+    val margin: Double,
+    val reliable: Boolean,
+)
+
 val OCCASIONS = listOf("birthday", "travel", "wedding", "family", "kids", "friends", "party", "festival", "sports", "pets", "food", "vlog", "other")
 val LENGTHS = listOf(0, 15, 30, 60, 180, 600)
 
@@ -73,6 +81,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     /** Length the user asked for in words ("make a 20 second video"); kept for later changes. */
     var askedLengthSec by mutableStateOf<Double?>(null); private set
     var song by mutableStateOf<Song?>(null); private set
+    val audioMatches = mutableStateMapOf<Int, ClipAudioMatch>()
+    var matchingAudio by mutableStateOf(false); private set
 
     // Free song library
     val libResults = mutableStateListOf<LibraryTrack>()
@@ -96,6 +106,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     private var job: Job? = null
     private var analysisJob: Job? = null
+    private var matchingJob: Job? = null
     private var cachedFrames: List<Frame>? = null
 
     val totalFootage: Double get() = clips.sumOf { it.meta.durationSec }
@@ -167,6 +178,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             cachedFrames = null
             status = if (loaded.size < uris.size) "Some files couldn't be read and were skipped." else null
             understand()
+            if (song != null) matchAudioFragments()
         }
     }
 
@@ -181,8 +193,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun startOver() {
-        job?.cancel(); analysisJob?.cancel()
-        clips.clear(); insights.clear(); chat.clear(); clipCuts.clear(); askedLengthSec = null
+        job?.cancel(); analysisJob?.cancel(); matchingJob?.cancel()
+        clips.clear(); insights.clear(); chat.clear(); clipCuts.clear(); audioMatches.clear(); askedLengthSec = null
         plan = null; output = null; qa = null; status = null; busy = false; analyzing = false
         suggestions = null; selectedPreset = null; cachedFrames = null; windows = null
     }
@@ -317,9 +329,64 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             if (s == null) { status = "Couldn't read that audio file. Try another song."; return@launch }
             song = s
             musicSource = MusicSource.MY_SONG
-            status = if (s.tempo != null) "Song ready: ${name.substringBeforeLast('.')} (${s.tempo.bpm.toInt()} BPM, cuts will follow the beat)."
+            status = if (s.tempo != null) "Song ready: ${name.substringBeforeLast('.')} (${s.tempo.bpm.toInt()} BPM)."
             else "Song ready: ${name.substringBeforeLast('.')}."
+            if (clips.isNotEmpty()) matchAudioFragments()
         }
+    }
+
+    /** Compare each imported clip's soundtrack against the selected complete song. */
+    fun matchAudioFragments() {
+        val reference = song?.envelope ?: return
+        if (clips.isEmpty() || matchingAudio) return
+        matchingJob?.cancel()
+        matchingJob = viewModelScope.launch {
+            matchingAudio = true
+            audioMatches.clear()
+            try {
+                val snapshot = clips.toList()
+                for ((i, clip) in snapshot.withIndex()) {
+                    if (!clip.meta.hasAudio) continue
+                    status = "Matching audio ${i + 1}/${snapshot.size}: ${clip.meta.name}"
+                    val envelope = withContext(Dispatchers.IO) {
+                        AudioTools.envelope(ctx, clip.uri, 0.02, clip.meta.durationSec)
+                    } ?: continue
+                    val match = withContext(Dispatchers.Default) {
+                        AudioFingerprintMatcher.find(reference, envelope, 0.02)
+                    } ?: continue
+                    audioMatches[clip.meta.index] = ClipAudioMatch(
+                        clip.meta.index, match.offsetSec, match.correlation, match.margin, match.reliable
+                    )
+                }
+                val reliable = audioMatches.values.count { it.reliable }
+                status = "Audio matching finished: ${reliable} reliable match(es) out of ${audioMatches.size}. Check low-confidence results before editing."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                status = "Audio matching failed: ${e.message ?: "couldn't analyse the clips"}."
+            } finally {
+                matchingAudio = false
+            }
+        }
+    }
+
+    /** Assign matched clips their song offsets; unmatched segments are kept after the song timeline. */
+    private fun placeMatchedSegments(input: EditPlan): EditPlan {
+        val reliable = audioMatches.values.filter { it.reliable }.associateBy { it.clipIndex }
+        if (reliable.isEmpty()) return input
+        val matched = input.segments.filter { reliable.containsKey(it.clip) }
+            .map { seg -> seg.copy(timelineStartSec = (reliable[seg.clip]!!.offsetSec + seg.start).coerceAtLeast(0.0)) }
+            .sortedBy { it.timelineStartSec }
+        val unmatched = input.segments.filterNot { reliable.containsKey(it.clip) }
+        if (matched.isEmpty()) return input
+        val matchedEnd = matched.maxOf { (it.timelineStartSec ?: 0.0) + it.outputSec }
+        var cursor = matchedEnd
+        val appended = unmatched.map { seg ->
+            val placed = seg.copy(timelineStartSec = cursor)
+            cursor += seg.outputSec
+            placed
+        }
+        return input.copy(segments = matched + appended)
     }
 
     fun searchLibrary(query: String? = null) {
@@ -482,6 +549,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             busy = true
             try {
                 analysisJob?.let { if (it.isActive) { status = "Finishing watching your clips…"; it.join() } }
+                matchingJob?.let { if (it.isActive) { status = "Finishing audio matching…"; it.join() } }
                 val client = clientFor(provider, key, settings.model(provider))
                 val aiName = provider.displayName.substringBefore(" (")
                 // Exact requests are applied by code: time cuts and object crops.
@@ -591,6 +659,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 chat += ChatMessage(false, "${newPlan.summary} (${round1(newPlan.totalSec)} s, ${newPlan.segments.size} shots, " +
                     "${newPlan.effectiveTransition.label.lowercase()} transitions, ${newPlan.color.label.lowercase()} look)")
 
+                // A user-selected full song is the reference timeline: start its soundtrack at 0,
+                // not at a beat-picked excerpt, so matched clip positions stay aligned.
                 val music: MusicMux.Source? = when (musicSource) {
                     MusicSource.ORIGINAL -> null
                     MusicSource.MOOD -> {
@@ -600,7 +670,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.Default) { MusicSynth.render(newPlan.mood, minOf(newPlan.totalSec + 2, 95.0), f) }
                         MusicMux.Source.File(Uri.fromFile(f), 0.0)
                     }
-                    MusicSource.MY_SONG, MusicSource.LIBRARY -> songNow?.let { s ->
+                    MusicSource.MY_SONG -> songNow?.let { s -> MusicMux.Source.File(s.uri, 0.0) }
+                    MusicSource.LIBRARY -> songNow?.let { s ->
                         val start = s.envelope?.let { Beat.bestStart(it, 0.02, minOf(newPlan.totalSec, 30.0), s.tempo) } ?: 0.0
                         MusicMux.Source.File(s.uri, start)
                     }
@@ -628,6 +699,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                         targetSec = target, usableSec = usableFootage())
                 }
 
+                newPlan = placeMatchedSegments(newPlan)
+                plan = newPlan
+                val matchedCount = newPlan.segments.count { it.timelineStartSec != null }
+                if (matchedCount > 0) {
+                    chat += ChatMessage(false, "🎵 Placed $matchedCount video segment(s) at their detected positions in the full song. Empty sections are left blank for you to fill.")
+                }
                 var video = renderPlan(newPlan, music)
                 var musicNow = music
                 var report = inspect(newPlan, video, musicNow)
@@ -670,7 +747,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                                     musicOn = musicSource != MusicSource.ORIGINAL, useAllClips = useAll, order = order, cuts = clipCuts.toMap(), targetSec = target,
                     keepAiLengths = !isOn(Opt.MOOD) && intents.mood == null,
                                 )
-                            fixPlan = pinEdges(ruled, CutRefiner.refine(ruled, durations, insights.toMap(), grid))
+                            fixPlan = placeMatchedSegments(pinEdges(ruled, CutRefiner.refine(ruled, durations, insights.toMap(), grid)))
                             fixedNotes += "replaced dull or broken shots"
                             needRender = true
                         }
