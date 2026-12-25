@@ -437,13 +437,38 @@ private fun StylePanel(vm: EditorViewModel, pickSong: () -> Unit, onCreate: () -
             if (it == MusicSource.LIBRARY && vm.libResults.isEmpty()) vm.searchLibrary()
         }
         if (vm.isOn(Opt.MUSIC)) when (vm.musicSource) {
-            MusicSource.MY_SONG -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    vm.song?.let { song -> "🎵 ${song.name.substringBeforeLast('.')}" + (song.tempo?.let { " · ${it.bpm.toInt()} BPM" } ?: "") }
-                        ?: "No song picked yet",
-                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                )
-                TextButton(onClick = pickSong) { Text(if (vm.song == null) "Pick a song" else "Change") }
+            MusicSource.MY_SONG -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        vm.song?.let { song -> "🎵 ${song.name.substringBeforeLast('.')}" + (song.tempo?.let { " · ${it.bpm.toInt()} BPM" } ?: "") }
+                            ?: "No song picked yet",
+                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = pickSong) { Text(if (vm.song == null) "Pick a song" else "Change") }
+                }
+                if (vm.song != null && vm.clips.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = { vm.matchAudioFragments() },
+                        enabled = !vm.matchingAudio,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (vm.matchingAudio) "Searching clip audio…" else "Find each clip in the full song") }
+                    if (vm.audioMatches.isNotEmpty()) {
+                        Text("Detected positions in the song", style = MaterialTheme.typography.labelLarge)
+                        vm.audioMatches.values.sortedBy { it.offsetSec }.forEach { match ->
+                            val mins = (match.offsetSec / 60).toInt()
+                            val secs = match.offsetSec.toInt() % 60
+                            val pct = (match.correlation * 100).toInt()
+                            Text(
+                                "Clip ${match.clipIndex + 1} · %02d:%02d · ${pct}% · ${if (match.reliable) "candidate" else "check manually"}".format(mins, secs),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (match.reliable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    } else if (!vm.matchingAudio) {
+                        Text("No matches found yet. Some clips may have no audio or too little matching music.",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
             MusicSource.LIBRARY -> LibraryPanel(vm)
             MusicSource.MOOD -> Text("Simple original ${vm.mood.label.lowercase()} music composed on your phone. Works offline.",
