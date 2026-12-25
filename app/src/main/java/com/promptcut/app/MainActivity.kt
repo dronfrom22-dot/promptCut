@@ -464,6 +464,27 @@ private fun StylePanel(vm: EditorViewModel, pickSong: () -> Unit, onCreate: () -
                                 color = if (match.reliable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
                             )
                         }
+                        val placed = vm.plan?.segments?.filter { it.timelineStartSec != null }?.sortedBy { it.timelineStartSec }
+                        if (!placed.isNullOrEmpty()) {
+                            Text("Song timeline · empty spaces are left for your own clips", style = MaterialTheme.typography.labelLarge)
+                            var cursor = 0.0
+                            placed.forEach { seg ->
+                                val start = seg.timelineStartSec ?: cursor
+                                if (start > cursor + 0.25) {
+                                    Text("EMPTY · %s–%s · add your video here".format(
+                                        "%02d:%02d".format((cursor / 60).toInt(), cursor.toInt() % 60),
+                                        "%02d:%02d".format((start / 60).toInt(), start.toInt() % 60)),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary)
+                                }
+                                val end = start + seg.outputSec
+                                Text("Clip ${seg.clip + 1} · %s–%s".format(
+                                    "%02d:%02d".format((start / 60).toInt(), start.toInt() % 60),
+                                    "%02d:%02d".format((end / 60).toInt(), end.toInt() % 60)),
+                                    style = MaterialTheme.typography.bodySmall)
+                                cursor = maxOf(cursor, end)
+                            }
+                        }
                     } else if (!vm.matchingAudio) {
                         Text("No matches found yet. Some clips may have no audio or too little matching music.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
